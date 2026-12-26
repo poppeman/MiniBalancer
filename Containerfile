@@ -7,7 +7,7 @@ COPY src ./src
 RUN cargo build --release
 
 # Runtime
-FROM alpine:3.20
+FROM alpine:3
 RUN adduser -D -H -u 10001 app && mkdir -p /config
 COPY --from=build /src/target/release/mini-balancer /usr/local/bin/mini-balancer
 USER app
