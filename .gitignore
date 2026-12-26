@@ -1,0 +1,9 @@
+# Rust build artifacts
+/target/
+
+# Local static config (copy config.example.toml to config.toml)
+/config.toml
+
+# Logs / temp
+*.log
+.DS_Store

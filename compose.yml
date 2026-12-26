@@ -1,0 +1,27 @@
+# Example compose service — drop into your existing compose stack (e.g. alongside Caddy
+# on the shared `caddy` network). Copy config.example.toml -> config.toml and edit backends
+# first (config.toml is gitignored). Config is mounted read-only into the container.
+services:
+  mini-balancer:
+    build:
+      context: .
+      dockerfile: Containerfile
+    image: mini-balancer:local
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./config.toml:/config/config.toml:ro
+    # Bridge DNS does not inherit the host's /etc/hosts or localhost:
+    # - host.docker.internal reaches services on the Docker host (use it in config.toml
+    #   instead of localhost / host-local names).
+    # - map LAN backend hostnames explicitly (or use their IP directly in config.toml).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+      # - "backend-host:192.168.1.10"
+    networks:
+      - caddy
+    restart: unless-stopped
+
+networks:
+  caddy:
+    # Already declared in your main compose file; use `external: true` if it lives elsewhere.

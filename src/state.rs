@@ -1,0 +1,505 @@
+use crate::{config::Config, metrics::Metrics};
+use serde::Serialize;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+
+/// Atomically takes a slot against `cap` if one is available.
+/// Returns true when the slot was claimed.
+fn try_claim_slot(inflight: &AtomicUsize, cap: Option<usize>) -> bool {
+    let mut current = inflight.load(Ordering::Acquire);
+    loop {
+        if let Some(c) = cap
+            && current >= c
+        {
+            return false;
+        }
+        match inflight.compare_exchange_weak(
+            current,
+            current + 1,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => return true,
+            Err(actual) => current = actual,
+        }
+    }
+}
+use tokio::sync::{Notify, RwLock};
+use tracing::{debug, info, warn};
+
+#[derive(Debug, Clone)]
+pub struct BackendRuntime {
+    pub name: String,
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub healthy: bool,
+    pub models: HashSet<String>,
+    pub static_models: bool,
+    pub last_error: Option<String>,
+    pub checked_once: bool,
+    pub configured_capacity: Option<usize>,
+    pub discovered_capacity: Option<usize>,
+    pub inflight: Arc<AtomicUsize>,
+    pub notify: Arc<Notify>,
+}
+
+impl BackendRuntime {
+    /// Effective concurrency cap: static config overrides API-discovered capacity.
+    pub fn capacity(&self) -> Option<usize> {
+        self.configured_capacity.or(self.discovered_capacity)
+    }
+}
+
+/// Holds one concurrency slot for a backend; releasing happens on Drop.
+pub struct BackendPermit {
+    pub backend: BackendRuntime,
+}
+
+impl Drop for BackendPermit {
+    fn drop(&mut self) {
+        self.backend.inflight.fetch_sub(1, Ordering::AcqRel);
+        self.backend.notify.notify_waiters();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcquireError {
+    NoHealthyBackend,
+    CapacityTimeout,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BackendSnapshot {
+    pub name: String,
+    pub base_url: String,
+    pub healthy: bool,
+    pub models: Vec<String>,
+    pub static_models: bool,
+    pub last_error: Option<String>,
+    pub max_concurrent_requests: Option<usize>,
+    pub discovered_concurrency: Option<usize>,
+    pub inflight_requests: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StateSnapshot {
+    pub backends: Vec<BackendSnapshot>,
+    pub models: Vec<String>,
+}
+
+pub struct AppState {
+    pub client: reqwest::Client,
+    pub backends: RwLock<Vec<BackendRuntime>>,
+    pub rr_counter: AtomicUsize,
+    pub rr_by_model: RwLock<HashMap<String, AtomicUsize>>,
+    pub health_check_interval: Duration,
+    pub queue_timeout: Duration,
+    pub include_stream_usage: bool,
+    pub metrics: Arc<Metrics>,
+}
+
+impl AppState {
+    pub fn new(cfg: Config) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(cfg.request_timeout_secs))
+            .build()
+            .expect("failed to build http client");
+
+        let backends = cfg
+            .backends
+            .into_iter()
+            .map(|b| {
+                let static_models = b.models.is_some();
+                let models = b
+                    .models
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|m| !m.trim().is_empty())
+                    .collect::<HashSet<_>>();
+                BackendRuntime {
+                    name: b.name,
+                    base_url: b.base_url.trim_end_matches('/').to_string(),
+                    api_key: b.api_key,
+                    healthy: false,
+                    models,
+                    static_models,
+                    last_error: Some("not checked yet".to_string()),
+                    checked_once: false,
+                    configured_capacity: b.max_concurrent_requests,
+                    discovered_capacity: None,
+                    inflight: Arc::new(AtomicUsize::new(0)),
+                    notify: Arc::new(Notify::new()),
+                }
+            })
+            .collect();
+
+        Self {
+            client,
+            backends: RwLock::new(backends),
+            rr_counter: AtomicUsize::new(0),
+            rr_by_model: RwLock::new(HashMap::new()),
+            health_check_interval: Duration::from_secs(cfg.health_check_interval_secs),
+            queue_timeout: Duration::from_secs(cfg.queue_timeout_secs),
+            include_stream_usage: cfg.include_stream_usage,
+            metrics: Arc::new(Metrics::new()),
+        }
+    }
+
+    pub fn spawn_health_checks(self: &Arc<Self>) {
+        let this = Arc::clone(self);
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(this.health_check_interval);
+            // first tick completes immediately; we already did an initial refresh, so consume it.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                this.refresh_all().await;
+            }
+        });
+    }
+
+    pub async fn refresh_all(&self) {
+        // Snapshot names/urls to avoid holding lock during network calls.
+        let targets: Vec<(String, String, Option<String>, bool)> = {
+            let backends = self.backends.read().await;
+            backends
+                .iter()
+                .map(|b| (b.name.clone(), b.base_url.clone(), b.api_key.clone(), b.static_models))
+                .collect()
+        };
+
+        let checks = targets.into_iter().map(|(name, base_url, api_key, static_models)| {
+            let client = self.client.clone();
+            async move {
+                let res = probe_backend(&client, &base_url, api_key.as_deref(), static_models).await;
+                (name, res)
+            }
+        });
+        let results = futures_util::future::join_all(checks).await;
+
+        let mut backends = self.backends.write().await;
+        for (name, res) in results {
+            if let Some(b) = backends.iter_mut().find(|b| b.name == name) {
+                match res {
+                    Ok(probe) => {
+                        let was_unhealthy = !b.healthy;
+                        let capacity_changed = b.discovered_capacity != probe.discovered_capacity;
+                        b.healthy = true;
+                        b.checked_once = true;
+                        b.last_error = None;
+                        b.discovered_capacity = probe.discovered_capacity;
+                        if let Some(models) = probe.models {
+                            b.models = models;
+                        }
+                        // if static_models, keep existing models
+                        if was_unhealthy {
+                            info!(backend = %b.name, models = ?b.models.iter().cloned().collect::<Vec<_>>(), max_concurrent_requests = ?b.capacity(), "backend is now healthy");
+                        } else if capacity_changed {
+                            info!(backend = %b.name, max_concurrent_requests = ?b.capacity(), discovered = ?probe.discovered_capacity, "backend concurrency updated");
+                        } else {
+                            debug!(backend = %b.name, model_count = b.models.len(), "backend health ok");
+                        }
+                    }
+                    Err(err) => {
+                        let was_healthy = b.healthy;
+                        let first_check = !b.checked_once;
+                        let error_changed = b.last_error.as_deref() != Some(err.as_str());
+                        b.healthy = false;
+                        b.checked_once = true;
+                        b.last_error = Some(err.clone());
+                        if was_healthy {
+                            warn!(backend = %b.name, base_url = %b.base_url, error = %err, "backend marked unhealthy");
+                        } else if first_check {
+                            warn!(backend = %b.name, base_url = %b.base_url, error = %err, "initial health check failed; backend unavailable (check DNS/network if in a container)");
+                        } else if error_changed {
+                            warn!(backend = %b.name, base_url = %b.base_url, error = %err, "backend health check error changed");
+                        } else {
+                            debug!(backend = %b.name, error = %err, "backend still unhealthy");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub async fn mark_backend_unhealthy(&self, name: &str, reason: &str) {
+        let mut backends = self.backends.write().await;
+        if let Some(b) = backends.iter_mut().find(|b| b.name == name) {
+            if b.healthy {
+                warn!(backend = %b.name, reason = %reason, "marking backend unhealthy due to request failure");
+            }
+            b.healthy = false;
+            b.last_error = Some(reason.to_string());
+        }
+    }
+
+    /// Selects a healthy backend (respecting model availability and concurrency limits)
+    /// and holds a concurrency slot until the caller drops the returned permit.
+    pub async fn acquire_backend(
+        &self,
+        model: Option<&str>,
+    ) -> Result<BackendPermit, AcquireError> {
+        let start = if let Some(model) = model {
+            self.next_index_for_model(model).await
+        } else {
+            self.rr_counter.fetch_add(1, Ordering::Relaxed)
+        };
+        let deadline = Instant::now() + self.queue_timeout;
+
+        loop {
+            let mut candidates = self.healthy_candidates(model).await;
+            if candidates.is_empty() {
+                return Err(AcquireError::NoHealthyBackend);
+            }
+            let rot = start % candidates.len();
+            candidates.rotate_left(rot);
+
+            for b in &candidates {
+                if try_claim_slot(&b.inflight, b.capacity()) {
+                    return Ok(BackendPermit { backend: b.clone() });
+                }
+            }
+
+            if Instant::now() >= deadline {
+                return Err(AcquireError::CapacityTimeout);
+            }
+            let wait = (deadline - Instant::now()).min(Duration::from_millis(100));
+            let notifies: Vec<_> = candidates
+                .iter()
+                .map(|b| Box::pin(b.notify.notified()))
+                .collect();
+            tokio::select! {
+                _ = futures_util::future::select_all(notifies) => {},
+                _ = tokio::time::sleep(wait) => {},
+            }
+        }
+    }
+
+    async fn healthy_candidates(&self, model: Option<&str>) -> Vec<BackendRuntime> {
+        let backends = self.backends.read().await;
+        backends
+            .iter()
+            .filter(|b| b.healthy && model.is_none_or(|m| b.models.contains(m)))
+            .cloned()
+            .collect()
+    }
+
+    async fn next_index_for_model(&self, model: &str) -> usize {
+        // Per-model round robin counter.
+        let mut map = self.rr_by_model.write().await;
+        let counter = map
+            .entry(model.to_string())
+            .or_insert_with(|| AtomicUsize::new(0));
+        counter.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub async fn aggregated_models(&self) -> Vec<serde_json::Value> {
+        let backends = self.backends.read().await;
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut models: Vec<String> = Vec::new();
+        for b in backends.iter().filter(|b| b.healthy) {
+            for m in &b.models {
+                if seen.insert(m.clone()) {
+                    models.push(m.clone());
+                }
+            }
+        }
+        models.sort();
+        models
+            .into_iter()
+            .map(|id| {
+                serde_json::json!({
+                    "id": id,
+                    "object": "model",
+                    "owned_by": "mini-balancer"
+                })
+            })
+            .collect()
+    }
+
+    pub async fn snapshot(&self) -> StateSnapshot {
+        let backends = self.backends.read().await;
+        let mut models: Vec<String> = backends
+            .iter()
+            .filter(|b| b.healthy)
+            .flat_map(|b| b.models.iter().cloned())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        models.sort();
+        let backends = backends
+            .iter()
+            .map(|b| {
+                let mut m: Vec<String> = b.models.iter().cloned().collect();
+                m.sort();
+                BackendSnapshot {
+                    name: b.name.clone(),
+                    base_url: b.base_url.clone(),
+                    healthy: b.healthy,
+                    models: m,
+                    static_models: b.static_models,
+                    last_error: b.last_error.clone(),
+                    max_concurrent_requests: b.capacity(),
+                    discovered_concurrency: b.discovered_capacity,
+                    inflight_requests: b.inflight.load(Ordering::Acquire),
+                }
+            })
+            .collect();
+        StateSnapshot { backends, models }
+    }
+}
+
+struct ProbeResult {
+    models: Option<HashSet<String>>,
+    discovered_capacity: Option<usize>,
+}
+
+async fn get_json(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let mut req = client.get(url);
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.map_err(|e| format!("GET {url} failed: {e}"))?;
+    let status = resp.status();
+    let body = resp
+        .text()
+        .await
+        .map_err(|e| format!("failed to read {url} response: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("GET {url} returned {}: {}", status, truncate(&body, 200)));
+    }
+    serde_json::from_str(&body).map_err(|e| format!("invalid JSON from {url}: {e}"))
+}
+
+async fn probe_backend(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    static_models: bool,
+) -> Result<ProbeResult, String> {
+    let base = base_url.trim_end_matches('/');
+    // /props is llama.cpp / Pyroclast style and reports `total_slots` (concurrency).
+    // It's optional: failures are ignored so OpenAI-only backends still work.
+    let models_url = format!("{base}/v1/models");
+    let props_url = format!("{base}/props");
+    let (models_res, props_res) = tokio::join!(
+        get_json(client, &models_url, api_key),
+        get_json(client, &props_url, api_key),
+    );
+
+    let models_json = models_res?;
+    let props_json = props_res.ok();
+
+    let discovered_capacity = props_json.as_ref().and_then(|v| {
+        extract_positive_usize(
+            v,
+            &[
+                "total_slots",
+                "max_concurrent_requests",
+                "max_concurrency",
+                "concurrency",
+            ],
+        )
+    });
+
+    if static_models {
+        // Just a health check; keep configured models.
+        return Ok(ProbeResult {
+            models: None,
+            discovered_capacity,
+        });
+    }
+
+    let parsed = models_json;
+    let models = extract_models_from_response(&parsed);
+    let discovered_capacity =
+        discovered_capacity.or_else(|| extract_concurrency_from_models(&parsed));
+    Ok(ProbeResult {
+        models: Some(models),
+        discovered_capacity,
+    })
+}
+
+fn extract_positive_usize(v: &serde_json::Value, keys: &[&str]) -> Option<usize> {
+    for key in keys {
+        if let Some(n) = v.get(key).and_then(|x| x.as_u64())
+            && n > 0
+        {
+            return Some(n as usize);
+        }
+    }
+    None
+}
+
+fn extract_concurrency_from_models(v: &serde_json::Value) -> Option<usize> {
+    let items = v
+        .get("data")
+        .and_then(|d| d.as_array())
+        .or_else(|| v.as_array())?;
+    let mut caps = Vec::new();
+    let keys = &[
+        "max_concurrent_requests",
+        "max_concurrency",
+        "concurrency",
+        "total_slots",
+        "max_slots",
+    ];
+    for item in items {
+        if let Some(c) = extract_positive_usize(item, keys) {
+            caps.push(c);
+        }
+        if let Some(meta) = item.get("meta")
+            && let Some(c) = extract_positive_usize(meta, keys)
+        {
+            caps.push(c);
+        }
+    }
+    caps.into_iter().min()
+}
+
+fn extract_models_from_response(v: &serde_json::Value) -> HashSet<String> {
+    let mut out = HashSet::new();
+    // OpenAI format: {"object":"list","data":[{"id":"..."}, ...]}
+    if let Some(data) = v.get("data").and_then(|d| d.as_array()) {
+        for item in data {
+            if let Some(id) = item.get("id").and_then(|s| s.as_str()) {
+                if !id.is_empty() {
+                    out.insert(id.to_string());
+                }
+            } else if let Some(id) = item.as_str() {
+                // Some servers may return simple string arrays
+                if !id.is_empty() {
+                    out.insert(id.to_string());
+                }
+            }
+        }
+    } else if let Some(arr) = v.as_array() {
+        // Bare array response
+        for item in arr {
+            if let Some(id) = item.get("id").and_then(|s| s.as_str()) {
+                out.insert(id.to_string());
+            } else if let Some(id) = item.as_str() {
+                out.insert(id.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn truncate(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        s.to_string()
+    } else {
+        format!("{}...", &s[..max])
+    }
+}

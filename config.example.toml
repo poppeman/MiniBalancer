@@ -1,0 +1,40 @@
+# MiniBalancer configuration
+# A tiny OpenAI-compatible load balancer for inference APIs.
+
+# Address the balancer listens on.
+listen = "0.0.0.0:8080"
+
+# How often to poll each backend for health and model discovery (seconds).
+health_check_interval_secs = 10
+
+# Timeout for requests to backends (seconds). Applies to proxied requests and model discovery.
+request_timeout_secs = 120
+
+# Add stream_options.include_usage=true to streaming JSON requests so backends return token
+# usage (needed for tg/s metrics on streamed responses). Set to false if a backend rejects
+# stream_options. Non-streaming responses usually include usage without this option.
+include_stream_usage = true
+
+# How long a request waits for a backend concurrency slot when all eligible backends are
+# at capacity (seconds). Requests that cannot get a slot in time get 503.
+queue_timeout_secs = 60
+
+# Backends are OpenAI-compatible servers (must expose GET /v1/models).
+# The balancer inspects /v1/models to learn which models each host supplies and routes
+# requests to a healthy backend that advertises the requested model (round-robin per model).
+
+[[backends]]
+name = "local-1"
+base_url = "http://localhost:8083"
+# api_key = "sk-..."          # optional: sent as Authorization: Bearer <key> to this backend
+# models = ["my-model"]       # optional: static model list; skips model discovery but still health-checks
+
+# Concurrency: the balancer limits in-flight requests per backend. The cap is discovered
+# from the backend when it exposes it (llama.cpp/Pyroclast style `/props` -> `total_slots`,
+# or a concurrency field in `/v1/models`). Set the option below to override the discovered
+# value or to cap a backend whose API does not report concurrency:
+# max_concurrent_requests = 1
+
+# [[backends]]
+# name = "local-2"
+# base_url = "http://localhost:8084"
