@@ -500,6 +500,34 @@ fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
         s.to_string()
     } else {
-        format!("{}...", &s[..max])
+        let mut end = max;
+        while !s.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &s[..end])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::truncate;
+
+    #[test]
+    fn truncate_preserves_short_strings() {
+        assert_eq!(truncate("hello", 200), "hello");
+    }
+
+    #[test]
+    fn truncate_handles_ascii() {
+        assert_eq!(
+            truncate(&"a".repeat(201), 200),
+            format!("{}...", "a".repeat(200))
+        );
+    }
+
+    #[test]
+    fn truncate_does_not_split_utf8_characters() {
+        let input = format!("{}étail", "a".repeat(199));
+        assert_eq!(truncate(&input, 200), format!("{}...", "a".repeat(199)));
     }
 }
