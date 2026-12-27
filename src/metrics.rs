@@ -511,7 +511,7 @@ struct MeterState {
     is_sse: bool,
     usage: Option<Usage>,
     timings: Option<Timings>,
-    sse_buf: String,
+    sse_buf: Vec<u8>,
     json_buf: Vec<u8>,
     // Kept alive until the response stream ends or is dropped, so backend concurrency
     // limits apply to the full lifetime of a request.
@@ -543,7 +543,7 @@ pub fn meter_stream(
         is_sse,
         usage: None,
         timings: None,
-        sse_buf: String::new(),
+        sse_buf: Vec::new(),
         json_buf: Vec::new(),
         _permit: permit,
         _inflight: inflight,
@@ -555,33 +555,40 @@ pub fn meter_stream(
                     let now = Instant::now();
                     if st.is_sse {
                         if st.sse_buf.len() < MAX_RESPONSE_CAPTURE {
-                            if let Ok(text) = std::str::from_utf8(bytes) {
-                                st.sse_buf.push_str(text);
-                                if st.sse_buf.len() > MAX_RESPONSE_CAPTURE {
-                                    st.sse_buf.clear();
-                                } else {
-                                    while let Some(pos) = st.sse_buf.find('\n') {
-                                        let line: String = st.sse_buf.drain(..=pos).collect();
-                                        let line = line.trim();
-                                        if let Some(data) = line.strip_prefix("data:") {
-                                            let data = data.trim();
-                                            if data.is_empty() || data == "[DONE]" {
-                                                continue;
-                                            }
-                                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
-                                                if st.usage.is_none() {
-                                                    if let Some(u) = parse_usage(&v) {
-                                                        st.usage = Some(u);
-                                                    }
-                                                } else if let Some(u) = parse_usage(&v) {
+                            // Keep incomplete UTF-8 sequences buffered until the next chunk.
+                            // A newline cannot occur inside a multibyte UTF-8 character, so
+                            // complete lines can be decoded independently.
+                            st.sse_buf.extend_from_slice(bytes);
+                            if st.sse_buf.len() > MAX_RESPONSE_CAPTURE {
+                                st.sse_buf.clear();
+                            } else {
+                                while let Some(pos) = st.sse_buf.iter().position(|&b| b == b'\n') {
+                                    let line: Vec<u8> = st.sse_buf.drain(..=pos).collect();
+                                    let Ok(line) = std::str::from_utf8(&line) else {
+                                        continue;
+                                    };
+                                    let line = line.trim();
+                                    if let Some(data) = line.strip_prefix("data:") {
+                                        let data = data.trim();
+                                        if data.is_empty() || data == "[DONE]" {
+                                            continue;
+                                        }
+                                        if let Ok(v) =
+                                            serde_json::from_str::<serde_json::Value>(data)
+                                        {
+                                            if st.usage.is_none() {
+                                                if let Some(u) = parse_usage(&v) {
                                                     st.usage = Some(u);
                                                 }
-                                                if let Some(t) = parse_timings(&v) {
-                                                    st.timings = Some(t);
-                                                }
-                                                if st.first_token_at.is_none() && has_content_delta(&v) {
-                                                    st.first_token_at = Some(now);
-                                                }
+                                            } else if let Some(u) = parse_usage(&v) {
+                                                st.usage = Some(u);
+                                            }
+                                            if let Some(t) = parse_timings(&v) {
+                                                st.timings = Some(t);
+                                            }
+                                            if st.first_token_at.is_none() && has_content_delta(&v)
+                                            {
+                                                st.first_token_at = Some(now);
                                             }
                                         }
                                     }
@@ -654,4 +661,80 @@ pub fn meter_stream(
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use futures_util::stream;
+
+    #[tokio::test]
+    async fn sse_preserves_split_utf8_and_metrics() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"héllo 😀\"}}]}\n\n",
+            "data: {\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2},\"model\":\"test-model\"}\n\n",
+            "data: {\"timings\":{\"predicted_per_second\":12.5,\"predicted_ms\":160.0,\"predicted_n\":2}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let chunks: Vec<Vec<u8>> = body.bytes().map(|b| vec![b]).collect();
+        let input = stream::iter(
+            chunks
+                .into_iter()
+                .map(|chunk| Ok::<Bytes, reqwest::Error>(Bytes::from(chunk))),
+        );
+        let metrics = Arc::new(Metrics::new());
+        let output = meter_stream(
+            input,
+            Arc::clone(&metrics),
+            "backend".to_string(),
+            None,
+            true,
+            Instant::now(),
+            None,
+            None,
+        );
+
+        let received = output.collect::<Vec<_>>().await;
+        assert_eq!(received.len(), body.len());
+        assert!(received.into_iter().all(|item| item.is_ok()));
+
+        let snapshot = metrics.snapshot().await;
+        assert_eq!(snapshot.completions, 1);
+        assert_eq!(snapshot.total_completion_tokens, 2);
+        assert_eq!(snapshot.avg_tg_s, 12.5);
+        assert_eq!(snapshot.by_model["test-model"].total_completion_tokens, 2);
+    }
+
+    #[tokio::test]
+    async fn sse_split_utf8_preserves_first_token_timing() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"😀\"}}]}\n\n",
+            "data: {\"usage\":{\"completion_tokens\":1}}\n\n"
+        );
+        let chunks: Vec<Vec<u8>> = body.bytes().map(|b| vec![b]).collect();
+        let input = stream::iter(
+            chunks
+                .into_iter()
+                .map(|chunk| Ok::<Bytes, reqwest::Error>(Bytes::from(chunk))),
+        );
+        let metrics = Arc::new(Metrics::new());
+        let output = meter_stream(
+            input,
+            Arc::clone(&metrics),
+            "backend".to_string(),
+            None,
+            true,
+            Instant::now() - Duration::from_secs(60),
+            None,
+            None,
+        );
+
+        output.collect::<Vec<_>>().await;
+        let inner = metrics.inner.read().await;
+        assert!(
+            inner.total.total_generation_ms < 1_000.0,
+            "first-token timing was not recorded: {} ms",
+            inner.total.total_generation_ms
+        );
+    }
 }
