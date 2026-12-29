@@ -64,6 +64,7 @@ struct Stat {
     total_completion_tokens: u64,
     total_prompt_tokens: u64,
     total_latency_ms: f64,
+    latency_samples: u64,
     total_generation_ms: f64,
     last_tg_s: Option<f64>,
     last_completion_tokens: Option<u64>,
@@ -107,8 +108,8 @@ impl From<&Stat> for StatSnapshot {
             inflight: s.inflight,
             total_completion_tokens: s.total_completion_tokens,
             total_prompt_tokens: s.total_prompt_tokens,
-            avg_latency_ms: if s.completions > 0 {
-                s.total_latency_ms / s.completions as f64
+            avg_latency_ms: if s.latency_samples > 0 {
+                s.total_latency_ms / s.latency_samples as f64
             } else {
                 0.0
             },
@@ -382,6 +383,7 @@ fn inc_requests(s: &mut Stat, requests: u64, errors: u64) {
 
 fn add_latency(s: &mut Stat, latency: Duration) {
     s.total_latency_ms += latency.as_secs_f64() * 1000.0;
+    s.latency_samples += 1;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -397,6 +399,7 @@ fn add_completion(
     s.total_prompt_tokens += prompt_tokens.unwrap_or(0);
     s.total_completion_tokens += completion_tokens;
     s.total_latency_ms += latency.as_secs_f64() * 1000.0;
+    s.latency_samples += 1;
     s.total_generation_ms += generation.unwrap_or(latency).as_secs_f64() * 1000.0;
     s.last_completion_tokens = Some(completion_tokens);
     if let Some(tg) = tg_s {
@@ -703,6 +706,33 @@ mod tests {
         assert_eq!(snapshot.total_completion_tokens, 2);
         assert_eq!(snapshot.avg_tg_s, 12.5);
         assert_eq!(snapshot.by_model["test-model"].total_completion_tokens, 2);
+    }
+
+    #[tokio::test]
+    async fn latency_average_includes_responses_without_usage() {
+        let metrics = Metrics::new();
+        metrics
+            .record_completion(
+                "backend",
+                Some("model"),
+                Some(1),
+                1,
+                Duration::from_millis(100),
+                None,
+                None,
+            )
+            .await;
+        metrics
+            .record_latency_only("backend", Some("model"), Duration::from_millis(300))
+            .await;
+
+        let snapshot = metrics.snapshot().await;
+        assert_eq!(snapshot.by_model["model"].avg_latency_ms, 200.0);
+        assert_eq!(snapshot.by_backend["backend"].avg_latency_ms, 200.0);
+        assert_eq!(snapshot.completions, 1);
+
+        let inner = metrics.inner.read().await;
+        assert_eq!(StatSnapshot::from(&inner.total).avg_latency_ms, 200.0);
     }
 
     #[tokio::test]
