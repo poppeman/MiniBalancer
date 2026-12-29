@@ -2,6 +2,10 @@
 
 A tiny OpenAI-compatible inference load balancer in a single Rust binary.
 
+## Scope
+
+MiniBalancer is intended for home/internal use on a trusted network. It is a simple load balancer, not an authenticated public API gateway; do not expose it directly to untrusted networks.
+
 ## Features
 
 - **Single binary** (`mini-balancer`) built with Rust.
