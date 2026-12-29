@@ -3,9 +3,9 @@ use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
 use serde::Serialize;
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, HashSet, VecDeque},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, RwLock as StdRwLock},
     time::{Duration, Instant},
 };
 use tokio::sync::RwLock;
@@ -33,8 +33,10 @@ impl Drop for InflightGuard {
                 inner.total.inflight = inner.total.inflight.saturating_sub(1);
                 let b = inner.by_backend.entry(backend.clone()).or_default();
                 b.inflight = b.inflight.saturating_sub(1);
-                if let Some(model) = model.as_ref() {
-                    let m = inner.by_model.entry(model.clone()).or_default();
+                if let Some(m) = model
+                    .as_deref()
+                    .and_then(|model| inner.by_model.get_mut(model))
+                {
                     m.inflight = m.inflight.saturating_sub(1);
                 }
                 true
@@ -148,6 +150,7 @@ pub struct MetricsSnapshot {
 #[derive(Clone)]
 pub struct Metrics {
     inner: Arc<RwLock<MetricsInner>>,
+    known_models: Arc<StdRwLock<HashSet<String>>>,
 }
 
 impl Default for Metrics {
@@ -160,7 +163,29 @@ impl Metrics {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(RwLock::new(MetricsInner::default())),
+            known_models: Arc::new(StdRwLock::new(HashSet::new())),
         }
+    }
+
+    pub fn with_known_models(models: HashSet<String>) -> Self {
+        let metrics = Self::new();
+        metrics.set_known_models(models);
+        metrics
+    }
+
+    pub fn set_known_models(&self, models: HashSet<String>) {
+        *self.known_models.write().unwrap_or_else(|e| e.into_inner()) = models;
+    }
+
+    fn is_known_model(&self, model: &str) -> bool {
+        self.known_models
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(model)
+    }
+
+    fn known_model<'a>(&self, model: Option<&'a str>) -> Option<&'a str> {
+        model.filter(|m| self.is_known_model(m))
     }
 
     pub async fn record_request(&self, backend: &str, model: Option<&str>) {
@@ -171,7 +196,7 @@ impl Metrics {
             1,
             0,
         );
-        if let Some(model) = model {
+        if let Some(model) = self.known_model(model) {
             inc_requests(inner.by_model.entry(model.to_string()).or_default(), 1, 0);
         }
     }
@@ -184,7 +209,7 @@ impl Metrics {
             0,
             1,
         );
-        if let Some(model) = model {
+        if let Some(model) = self.known_model(model) {
             inc_requests(inner.by_model.entry(model.to_string()).or_default(), 0, 1);
         }
     }
@@ -199,7 +224,7 @@ impl Metrics {
             .entry(backend.to_string())
             .or_default()
             .inflight += 1;
-        if let Some(model) = model {
+        if let Some(model) = self.known_model(model) {
             inner
                 .by_model
                 .entry(model.to_string())
@@ -225,8 +250,7 @@ impl Metrics {
         inner.total.inflight = inner.total.inflight.saturating_sub(1);
         let b = inner.by_backend.entry(backend.to_string()).or_default();
         b.inflight = b.inflight.saturating_sub(1);
-        if let Some(model) = model {
-            let m = inner.by_model.entry(model.to_string()).or_default();
+        if let Some(m) = model.and_then(|model| inner.by_model.get_mut(model)) {
             m.inflight = m.inflight.saturating_sub(1);
         }
     }
@@ -284,7 +308,7 @@ impl Metrics {
             Some(effective_gen),
             tg_s,
         );
-        if let Some(model) = model {
+        if let Some(model) = self.known_model(model) {
             let m = inner.by_model.entry(model.to_string()).or_default();
             add_completion(
                 m,
@@ -304,7 +328,7 @@ impl Metrics {
             inner.by_backend.entry(backend.to_string()).or_default(),
             latency,
         );
-        if let Some(model) = model {
+        if let Some(model) = self.known_model(model) {
             add_latency(
                 inner.by_model.entry(model.to_string()).or_default(),
                 latency,
@@ -720,6 +744,10 @@ mod tests {
     use super::*;
     use futures_util::stream;
 
+    fn metrics_with_models(models: &[&str]) -> Metrics {
+        Metrics::with_known_models(models.iter().map(|m| (*m).to_string()).collect())
+    }
+
     #[tokio::test]
     async fn sse_preserves_split_utf8_and_metrics() {
         let body = concat!(
@@ -734,7 +762,7 @@ mod tests {
                 .into_iter()
                 .map(|chunk| Ok::<Bytes, reqwest::Error>(Bytes::from(chunk))),
         );
-        let metrics = Arc::new(Metrics::new());
+        let metrics = Arc::new(metrics_with_models(&["test-model"]));
         let output = meter_stream(
             input,
             Arc::clone(&metrics),
@@ -759,7 +787,7 @@ mod tests {
 
     #[tokio::test]
     async fn latency_average_includes_responses_without_usage() {
-        let metrics = Metrics::new();
+        let metrics = metrics_with_models(&["model"]);
         metrics
             .record_completion(
                 "backend",
@@ -782,6 +810,36 @@ mod tests {
 
         let inner = metrics.inner.read().await;
         assert_eq!(StatSnapshot::from(&inner.total).avg_latency_ms, 200.0);
+    }
+
+    #[tokio::test]
+    async fn unknown_models_are_not_tracked() {
+        let metrics = metrics_with_models(&["known"]);
+        metrics.record_request("backend", Some("known")).await;
+        metrics.record_error("backend", Some("unknown")).await;
+        metrics
+            .record_inflight_start("backend", Some("unknown"))
+            .await;
+        metrics
+            .record_inflight_end("backend", Some("unknown"))
+            .await;
+        metrics
+            .record_completion(
+                "backend",
+                Some("unknown"),
+                None,
+                1,
+                Duration::from_millis(1),
+                None,
+                None,
+            )
+            .await;
+
+        let snapshot = metrics.snapshot().await;
+        assert!(snapshot.by_model.contains_key("known"));
+        assert!(!snapshot.by_model.contains_key("unknown"));
+        assert_eq!(snapshot.requests, 1);
+        assert_eq!(snapshot.errors, 1);
     }
 
     #[tokio::test]

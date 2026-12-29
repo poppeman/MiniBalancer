@@ -148,6 +148,10 @@ impl AppState {
                     notify: Arc::new(Notify::new()),
                 }
             })
+            .collect::<Vec<_>>();
+        let known_models = backends
+            .iter()
+            .flat_map(|b| b.models.iter().cloned())
             .collect();
 
         Self {
@@ -162,7 +166,7 @@ impl AppState {
             sticky_ttl: Duration::from_secs(cfg.sticky_ttl_secs),
             sticky_max_entries: cfg.sticky_max_entries,
             sticky: RwLock::new(HashMap::new()),
-            metrics: Arc::new(Metrics::new()),
+            metrics: Arc::new(Metrics::with_known_models(known_models)),
         }
     }
 
@@ -252,6 +256,11 @@ impl AppState {
                 }
             }
         }
+        let known_models = backends
+            .iter()
+            .flat_map(|b| b.models.iter().cloned())
+            .collect();
+        self.metrics.set_known_models(known_models);
     }
 
     pub async fn mark_backend_unhealthy(&self, name: &str, reason: &str) {
@@ -292,7 +301,9 @@ impl AppState {
         }
 
         let start = if let Some(model) = model {
-            self.next_index_for_model(model).await
+            // Unknown models do not get a per-model counter; candidate selection
+            // below will reject them without allocating state.
+            self.next_index_for_model(model).await.unwrap_or(0)
         } else {
             self.rr_counter.fetch_add(1, Ordering::Relaxed)
         };
@@ -343,13 +354,21 @@ impl AppState {
             .collect()
     }
 
-    async fn next_index_for_model(&self, model: &str) -> usize {
+    async fn next_index_for_model(&self, model: &str) -> Option<usize> {
+        let known = {
+            let backends = self.backends.read().await;
+            backends.iter().any(|b| b.models.contains(model))
+        };
+        if !known {
+            return None;
+        }
+
         // Per-model round robin counter.
         let mut map = self.rr_by_model.write().await;
         let counter = map
             .entry(model.to_string())
             .or_insert_with(|| AtomicUsize::new(0));
-        counter.fetch_add(1, Ordering::Relaxed)
+        Some(counter.fetch_add(1, Ordering::Relaxed))
     }
 
     async fn sticky_backend(&self, key: &str) -> Option<String> {
@@ -620,7 +639,28 @@ fn truncate(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::truncate;
+    use super::{AppState, truncate};
+    use crate::config::{BackendConfig, Config};
+
+    fn test_config() -> Config {
+        Config {
+            listen: "127.0.0.1:0".to_string(),
+            health_check_interval_secs: 10,
+            request_timeout_secs: 120,
+            include_stream_usage: false,
+            queue_timeout_secs: 60,
+            sticky_sessions: false,
+            sticky_ttl_secs: 1800,
+            sticky_max_entries: 10_000,
+            backends: vec![BackendConfig {
+                name: "backend".to_string(),
+                base_url: "http://localhost:8080".to_string(),
+                api_key: None,
+                models: Some(vec!["known".to_string()]),
+                max_concurrent_requests: None,
+            }],
+        }
+    }
 
     #[test]
     fn truncate_preserves_short_strings() {
@@ -639,5 +679,17 @@ mod tests {
     fn truncate_does_not_split_utf8_characters() {
         let input = format!("{}étail", "a".repeat(199));
         assert_eq!(truncate(&input, 200), format!("{}...", "a".repeat(199)));
+    }
+
+    #[tokio::test]
+    async fn unknown_models_do_not_get_round_robin_counters() {
+        let state = AppState::new(test_config());
+
+        assert_eq!(state.next_index_for_model("unknown").await, None);
+        assert!(state.rr_by_model.read().await.is_empty());
+
+        assert_eq!(state.next_index_for_model("known").await, Some(0));
+        assert_eq!(state.next_index_for_model("known").await, Some(1));
+        assert_eq!(state.rr_by_model.read().await.len(), 1);
     }
 }
