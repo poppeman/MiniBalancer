@@ -61,6 +61,8 @@ async fn healthz(State(state): State<Arc<state::AppState>>) -> impl IntoResponse
     let snap = state.snapshot().await;
     let body = serde_json::json!({
         "status": "ok",
+        "sticky_sessions": state.sticky_sessions,
+        "sticky_entries": state.sticky_entry_count().await,
         "backends": snap.backends,
         "models": snap.models,
     });
@@ -122,6 +124,7 @@ async fn proxy(State(state): State<Arc<state::AppState>>, req: Request) -> Respo
     };
 
     let requested_model = extract_model(&body_bytes);
+    let sticky_key = sticky_key_for(&headers, &body_bytes);
     let body_bytes = if state.include_stream_usage {
         inject_stream_usage(&body_bytes).unwrap_or(body_bytes)
     } else {
@@ -129,7 +132,10 @@ async fn proxy(State(state): State<Arc<state::AppState>>, req: Request) -> Respo
     };
     let is_stream_request = is_streaming_request(&body_bytes);
 
-    let permit = match state.acquire_backend(requested_model.as_deref()).await {
+    let permit = match state
+        .acquire_backend(requested_model.as_deref(), sticky_key.as_deref())
+        .await
+    {
         Ok(p) => p,
         Err(err) => {
             let msg = match err {
@@ -271,6 +277,43 @@ fn inject_stream_usage(body: &[u8]) -> Option<Bytes> {
         serde_json::Value::Bool(true),
     );
     serde_json::to_vec(&v).ok().map(Bytes::from)
+}
+
+/// Derives a best-effort session key for sticky routing. Explicit per-session
+/// cues win over coarse proxies (client address) so that concurrent chats from
+/// the same client don't collapse onto one backend.
+///
+/// Precedence: `x-session-id`, `x-conversation-id`, OpenAI `user` body field,
+/// then the client address (X-Forwarded-For, then X-Real-IP).
+fn sticky_key_for(headers: &HeaderMap, body: &[u8]) -> Option<String> {
+    for name in ["x-session-id", "x-conversation-id"] {
+        if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            let v = v.trim();
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    if !body.is_empty() {
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
+            if let Some(user) = v.get("user").and_then(|u| u.as_str()) {
+                let user = user.trim();
+                if !user.is_empty() {
+                    return Some(user.to_string());
+                }
+            }
+        }
+    }
+    for name in ["x-forwarded-for", "x-real-ip"] {
+        if let Some(v) = headers.get(name).and_then(|v| v.to_str().ok()) {
+            // X-Forwarded-For may be a comma-separated chain; the client is first.
+            let client = v.split(',').next().unwrap_or("").trim();
+            if !client.is_empty() {
+                return Some(client.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn extract_model(body: &[u8]) -> Option<String> {

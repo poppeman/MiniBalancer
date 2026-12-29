@@ -18,6 +18,16 @@ pub struct Config {
     /// How long to wait for a backend slot when all backends are at capacity (seconds).
     #[serde(default = "default_queue_timeout")]
     pub queue_timeout_secs: u64,
+    /// Prefer routing consecutive requests of the same session to the same backend
+    /// (improves prompt/KV cache reuse). Set to false for plain round-robin.
+    #[serde(default = "default_true")]
+    pub sticky_sessions: bool,
+    /// How long an idle session stays pinned to a backend (seconds).
+    #[serde(default = "default_sticky_ttl")]
+    pub sticky_ttl_secs: u64,
+    /// Maximum number of tracked sessions before the oldest are evicted.
+    #[serde(default = "default_sticky_max_entries")]
+    pub sticky_max_entries: usize,
     /// Backends to balance across
     #[serde(default)]
     pub backends: Vec<BackendConfig>,
@@ -50,6 +60,15 @@ fn default_request_timeout() -> u64 {
 fn default_queue_timeout() -> u64 {
     60
 }
+fn default_true() -> bool {
+    true
+}
+fn default_sticky_ttl() -> u64 {
+    1800
+}
+fn default_sticky_max_entries() -> usize {
+    10_000
+}
 
 impl Config {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, Box<dyn std::error::Error>> {
@@ -68,6 +87,12 @@ impl Config {
         }
         if self.backends.is_empty() {
             return Err("config.backends must contain at least one backend".into());
+        }
+        if self.sticky_sessions && self.sticky_ttl_secs == 0 {
+            return Err("config.sticky_ttl_secs must be > 0 when sticky_sessions is enabled".into());
+        }
+        if self.sticky_sessions && self.sticky_max_entries == 0 {
+            return Err("config.sticky_max_entries must be > 0 when sticky_sessions is enabled".into());
         }
         for b in &self.backends {
             if b.name.trim().is_empty() {

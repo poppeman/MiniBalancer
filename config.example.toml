@@ -19,6 +19,17 @@ include_stream_usage = true
 # at capacity (seconds). Requests that cannot get a slot in time get 503.
 queue_timeout_secs = 60
 
+# Session stickiness: consecutive requests from the same session prefer the same backend,
+# which keeps the backend's prompt/KV cache warm for multi-turn chats. Stickiness is
+# best-effort: if the pinned backend is unhealthy, no longer serves the model, or is at
+# capacity, the request falls back to normal round-robin (and re-pins to the backend that
+# served it). Set to false for plain round-robin.
+sticky_sessions = true
+# How long an idle session stays pinned (seconds).
+sticky_ttl_secs = 1800
+# Upper bound on tracked sessions; the oldest pin is evicted when the limit is reached.
+sticky_max_entries = 10000
+
 # Backends are OpenAI-compatible servers (must expose GET /v1/models).
 # The balancer inspects /v1/models to learn which models each host supplies and routes
 # requests to a healthy backend that advertises the requested model (round-robin per model).

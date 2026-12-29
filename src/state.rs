@@ -93,6 +93,13 @@ pub struct StateSnapshot {
     pub models: Vec<String>,
 }
 
+/// Pin of a session key to a backend name, with the time it was last used.
+#[derive(Debug, Clone)]
+struct StickyEntry {
+    backend: String,
+    last_seen: Instant,
+}
+
 pub struct AppState {
     pub client: reqwest::Client,
     pub backends: RwLock<Vec<BackendRuntime>>,
@@ -101,6 +108,10 @@ pub struct AppState {
     pub health_check_interval: Duration,
     pub queue_timeout: Duration,
     pub include_stream_usage: bool,
+    pub sticky_sessions: bool,
+    pub sticky_ttl: Duration,
+    pub sticky_max_entries: usize,
+    sticky: RwLock<HashMap<String, StickyEntry>>,
     pub metrics: Arc<Metrics>,
 }
 
@@ -147,6 +158,10 @@ impl AppState {
             health_check_interval: Duration::from_secs(cfg.health_check_interval_secs),
             queue_timeout: Duration::from_secs(cfg.queue_timeout_secs),
             include_stream_usage: cfg.include_stream_usage,
+            sticky_sessions: cfg.sticky_sessions,
+            sticky_ttl: Duration::from_secs(cfg.sticky_ttl_secs),
+            sticky_max_entries: cfg.sticky_max_entries,
+            sticky: RwLock::new(HashMap::new()),
             metrics: Arc::new(Metrics::new()),
         }
     }
@@ -160,6 +175,7 @@ impl AppState {
             loop {
                 ticker.tick().await;
                 this.refresh_all().await;
+                this.purge_sticky().await;
             }
         });
     }
@@ -244,7 +260,25 @@ impl AppState {
     pub async fn acquire_backend(
         &self,
         model: Option<&str>,
+        sticky_key: Option<&str>,
     ) -> Result<BackendPermit, AcquireError> {
+        if self.sticky_sessions && let Some(key) = sticky_key {
+            let pinned = self.sticky_backend(key).await;
+            // Fresh lookup so health/model/capacity changes are always honoured.
+            if let Some(name) = pinned {
+                let candidates = self.healthy_candidates(model).await;
+                if let Some(b) = candidates.iter().find(|b| b.name == name) {
+                    // Only take the pinned backend if a slot is free right now.
+                    // If it is busy we spill to round-robin rather than blocking a
+                    // session on a saturated backend while others sit idle.
+                    if try_claim_slot(&b.inflight, b.capacity()) {
+                        self.touch_sticky(key, &b.name).await;
+                        return Ok(BackendPermit { backend: b.clone() });
+                    }
+                }
+            }
+        }
+
         let start = if let Some(model) = model {
             self.next_index_for_model(model).await
         } else {
@@ -262,6 +296,11 @@ impl AppState {
 
             for b in &candidates {
                 if try_claim_slot(&b.inflight, b.capacity()) {
+                    // Re-pin on fallback so the session converges on a backend that
+                    // is actually serving it (e.g. after failover or a full slot).
+                    if self.sticky_sessions && let Some(key) = sticky_key {
+                        self.touch_sticky(key, &b.name).await;
+                    }
                     return Ok(BackendPermit { backend: b.clone() });
                 }
             }
@@ -297,6 +336,43 @@ impl AppState {
             .entry(model.to_string())
             .or_insert_with(|| AtomicUsize::new(0));
         counter.fetch_add(1, Ordering::Relaxed)
+    }
+
+    async fn sticky_backend(&self, key: &str) -> Option<String> {
+        let map = self.sticky.read().await;
+        let entry = map.get(key)?;
+        if entry.last_seen.elapsed() > self.sticky_ttl {
+            return None;
+        }
+        Some(entry.backend.clone())
+    }
+
+    /// Records/refreshes a session pin and evicts expired or excess entries.
+    async fn touch_sticky(&self, key: &str, backend: &str) {
+        let mut map = self.sticky.write().await;
+        let now = Instant::now();
+        map.retain(|_, e| now.duration_since(e.last_seen) <= self.sticky_ttl);
+        if map.len() >= self.sticky_max_entries && !map.contains_key(key) {
+            // Evict the oldest entry to keep the map bounded.
+            if let Some(oldest) = map
+                .iter()
+                .min_by_key(|(_, e)| e.last_seen)
+                .map(|(k, _)| k.clone())
+            {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(
+            key.to_string(),
+            StickyEntry {
+                backend: backend.to_string(),
+                last_seen: now,
+            },
+        );
+    }
+
+    pub async fn sticky_entry_count(&self) -> usize {
+        self.sticky.read().await.len()
     }
 
     pub async fn aggregated_models(&self) -> Vec<serde_json::Value> {
@@ -352,6 +428,19 @@ impl AppState {
             })
             .collect();
         StateSnapshot { backends, models }
+    }
+}
+
+impl AppState {
+    /// Drops expired session pins; called periodically so idle maps don't grow
+    /// between requests.
+    pub async fn purge_sticky(&self) {
+        if !self.sticky_sessions {
+            return;
+        }
+        let now = Instant::now();
+        let mut map = self.sticky.write().await;
+        map.retain(|_, e| now.duration_since(e.last_seen) <= self.sticky_ttl);
     }
 }
 
