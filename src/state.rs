@@ -3,8 +3,8 @@ use serde::Serialize;
 use std::{
     collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -186,17 +186,27 @@ impl AppState {
             let backends = self.backends.read().await;
             backends
                 .iter()
-                .map(|b| (b.name.clone(), b.base_url.clone(), b.api_key.clone(), b.static_models))
+                .map(|b| {
+                    (
+                        b.name.clone(),
+                        b.base_url.clone(),
+                        b.api_key.clone(),
+                        b.static_models,
+                    )
+                })
                 .collect()
         };
 
-        let checks = targets.into_iter().map(|(name, base_url, api_key, static_models)| {
-            let client = self.client.clone();
-            async move {
-                let res = probe_backend(&client, &base_url, api_key.as_deref(), static_models).await;
-                (name, res)
-            }
-        });
+        let checks = targets
+            .into_iter()
+            .map(|(name, base_url, api_key, static_models)| {
+                let client = self.client.clone();
+                async move {
+                    let res =
+                        probe_backend(&client, &base_url, api_key.as_deref(), static_models).await;
+                    (name, res)
+                }
+            });
         let results = futures_util::future::join_all(checks).await;
 
         let mut backends = self.backends.write().await;
@@ -262,7 +272,9 @@ impl AppState {
         model: Option<&str>,
         sticky_key: Option<&str>,
     ) -> Result<BackendPermit, AcquireError> {
-        if self.sticky_sessions && let Some(key) = sticky_key {
+        if self.sticky_sessions
+            && let Some(key) = sticky_key
+        {
             let pinned = self.sticky_backend(key).await;
             // Fresh lookup so health/model/capacity changes are always honoured.
             if let Some(name) = pinned {
@@ -298,7 +310,9 @@ impl AppState {
                 if try_claim_slot(&b.inflight, b.capacity()) {
                     // Re-pin on fallback so the session converges on a backend that
                     // is actually serving it (e.g. after failover or a full slot).
-                    if self.sticky_sessions && let Some(key) = sticky_key {
+                    if self.sticky_sessions
+                        && let Some(key) = sticky_key
+                    {
                         self.touch_sticky(key, &b.name).await;
                     }
                     return Ok(BackendPermit { backend: b.clone() });
@@ -458,14 +472,21 @@ async fn get_json(
     if let Some(key) = api_key {
         req = req.bearer_auth(key);
     }
-    let resp = req.send().await.map_err(|e| format!("GET {url} failed: {e}"))?;
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| format!("GET {url} failed: {e}"))?;
     let status = resp.status();
     let body = resp
         .text()
         .await
         .map_err(|e| format!("failed to read {url} response: {e}"))?;
     if !status.is_success() {
-        return Err(format!("GET {url} returned {}: {}", status, truncate(&body, 200)));
+        return Err(format!(
+            "GET {url} returned {}: {}",
+            status,
+            truncate(&body, 200)
+        ));
     }
     serde_json::from_str(&body).map_err(|e| format!("invalid JSON from {url}: {e}"))
 }

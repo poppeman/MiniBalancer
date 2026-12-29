@@ -45,7 +45,9 @@ impl Drop for InflightGuard {
             let metrics = Arc::clone(&self.metrics);
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 handle.spawn(async move {
-                    metrics.record_inflight_end(&backend, model.as_deref()).await;
+                    metrics
+                        .record_inflight_end(&backend, model.as_deref())
+                        .await;
                 });
             }
         }
@@ -177,7 +179,11 @@ impl Metrics {
     pub async fn record_error(&self, backend: &str, model: Option<&str>) {
         let mut inner = self.inner.write().await;
         inc_requests(&mut inner.total, 0, 1);
-        inc_requests(inner.by_backend.entry(backend.to_string()).or_default(), 0, 1);
+        inc_requests(
+            inner.by_backend.entry(backend.to_string()).or_default(),
+            0,
+            1,
+        );
         if let Some(model) = model {
             inc_requests(inner.by_model.entry(model.to_string()).or_default(), 0, 1);
         }
@@ -188,9 +194,17 @@ impl Metrics {
     pub async fn record_inflight_start(&self, backend: &str, model: Option<&str>) {
         let mut inner = self.inner.write().await;
         inner.total.inflight += 1;
-        inner.by_backend.entry(backend.to_string()).or_default().inflight += 1;
+        inner
+            .by_backend
+            .entry(backend.to_string())
+            .or_default()
+            .inflight += 1;
         if let Some(model) = model {
-            inner.by_model.entry(model.to_string()).or_default().inflight += 1;
+            inner
+                .by_model
+                .entry(model.to_string())
+                .or_default()
+                .inflight += 1;
         }
     }
 
@@ -262,10 +276,24 @@ impl Metrics {
             tg_s,
         );
         let b = inner.by_backend.entry(backend.to_string()).or_default();
-        add_completion(b, prompt_tokens, completion_tokens, latency, Some(effective_gen), tg_s);
+        add_completion(
+            b,
+            prompt_tokens,
+            completion_tokens,
+            latency,
+            Some(effective_gen),
+            tg_s,
+        );
         if let Some(model) = model {
             let m = inner.by_model.entry(model.to_string()).or_default();
-            add_completion(m, prompt_tokens, completion_tokens, latency, Some(effective_gen), tg_s);
+            add_completion(
+                m,
+                prompt_tokens,
+                completion_tokens,
+                latency,
+                Some(effective_gen),
+                tg_s,
+            );
         }
     }
 
@@ -277,7 +305,10 @@ impl Metrics {
             latency,
         );
         if let Some(model) = model {
-            add_latency(inner.by_model.entry(model.to_string()).or_default(), latency);
+            add_latency(
+                inner.by_model.entry(model.to_string()).or_default(),
+                latency,
+            );
         }
     }
 
@@ -322,7 +353,15 @@ impl Metrics {
         ));
         out.push_str(&format!(
             "{:<36} {:>6} {:>6} {:>9} {:>8} {:>10} {:>11} {:>11} {:>10}\n",
-            "model", "reqs", "errs", "tokens", "inflight", "avg tg/s", "recent tg/s", "last tg/s", "avg ms"
+            "model",
+            "reqs",
+            "errs",
+            "tokens",
+            "inflight",
+            "avg tg/s",
+            "recent tg/s",
+            "last tg/s",
+            "avg ms"
         ));
         for (model, s) in &snap.by_model {
             out.push_str(&format!(
@@ -338,10 +377,18 @@ impl Metrics {
                 s.avg_latency_ms,
             ));
         }
-        out.push_str("\n");
+        out.push('\n');
         out.push_str(&format!(
             "{:<36} {:>6} {:>6} {:>9} {:>8} {:>10} {:>11} {:>11} {:>10}\n",
-            "backend", "reqs", "errs", "tokens", "inflight", "avg tg/s", "recent tg/s", "last tg/s", "avg ms"
+            "backend",
+            "reqs",
+            "errs",
+            "tokens",
+            "inflight",
+            "avg tg/s",
+            "recent tg/s",
+            "last tg/s",
+            "avg ms"
         ));
         for (backend, s) in &snap.by_backend {
             out.push_str(&format!(
@@ -613,12 +660,13 @@ pub fn meter_stream(
             }
             None => {
                 let latency = st.started.elapsed();
-                if !st.is_sse && st.json_buf.len() <= MAX_RESPONSE_CAPTURE {
-                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&st.json_buf) {
-                        st.usage = parse_usage(&v);
-                        if let Some(t) = parse_timings(&v) {
-                            st.timings = Some(t);
-                        }
+                if !st.is_sse
+                    && st.json_buf.len() <= MAX_RESPONSE_CAPTURE
+                    && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&st.json_buf)
+                {
+                    st.usage = parse_usage(&v);
+                    if let Some(t) = parse_timings(&v) {
+                        st.timings = Some(t);
                     }
                 }
                 let model = st
@@ -626,10 +674,11 @@ pub fn meter_stream(
                     .as_ref()
                     .and_then(|u| u.model.clone())
                     .or(st.model.clone());
-                let generation = if st.is_sse && st.first_token_at.is_some() {
+                let generation = if st.is_sse
+                    && let Some(first) = st.first_token_at
+                {
                     // SSE: measure from first content token to final chunk (decode time).
                     // Use the last chunk timestamp as end.
-                    let first = st.first_token_at.unwrap();
                     let elapsed = first.elapsed();
                     if elapsed > Duration::ZERO {
                         Some(elapsed)

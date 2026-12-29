@@ -89,10 +89,14 @@ impl Config {
             return Err("config.backends must contain at least one backend".into());
         }
         if self.sticky_sessions && self.sticky_ttl_secs == 0 {
-            return Err("config.sticky_ttl_secs must be > 0 when sticky_sessions is enabled".into());
+            return Err(
+                "config.sticky_ttl_secs must be > 0 when sticky_sessions is enabled".into(),
+            );
         }
         if self.sticky_sessions && self.sticky_max_entries == 0 {
-            return Err("config.sticky_max_entries must be > 0 when sticky_sessions is enabled".into());
+            return Err(
+                "config.sticky_max_entries must be > 0 when sticky_sessions is enabled".into(),
+            );
         }
         for b in &self.backends {
             if b.name.trim().is_empty() {
@@ -102,13 +106,23 @@ impl Config {
                 return Err(format!("backend '{}': base_url must not be empty", b.name));
             }
             // Basic URL sanity check
-            let url = url::Url::parse(&b.base_url)
-                .map_err(|e| format!("backend '{}': invalid base_url '{}': {e}", b.name, b.base_url))?;
+            let url = url::Url::parse(&b.base_url).map_err(|e| {
+                format!(
+                    "backend '{}': invalid base_url '{}': {e}",
+                    b.name, b.base_url
+                )
+            })?;
             if url.scheme() != "http" && url.scheme() != "https" {
-                return Err(format!("backend '{}': base_url must be http or https", b.name));
+                return Err(format!(
+                    "backend '{}': base_url must be http or https",
+                    b.name
+                ));
             }
             if b.max_concurrent_requests == Some(0) {
-                return Err(format!("backend '{}': max_concurrent_requests must be > 0", b.name));
+                return Err(format!(
+                    "backend '{}': max_concurrent_requests must be > 0",
+                    b.name
+                ));
             }
         }
         Ok(())

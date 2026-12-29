@@ -3,12 +3,12 @@ mod metrics;
 mod state;
 
 use axum::{
+    Router,
     body::Body,
     extract::{Request, State},
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
     routing::{any, get},
-    Router,
 };
 use bytes::Bytes;
 use clap::Parser;
@@ -17,7 +17,10 @@ use std::{net::SocketAddr, sync::Arc, time::Instant};
 use tracing::{error, info, warn};
 
 #[derive(Parser, Debug)]
-#[command(name = "mini-balancer", about = "Tiny OpenAI-compatible inference load balancer")]
+#[command(
+    name = "mini-balancer",
+    about = "Tiny OpenAI-compatible inference load balancer"
+)]
 struct Args {
     /// Path to TOML config file
     #[arg(short, long, default_value = "config.toml")]
@@ -45,13 +48,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let app = Router::new()
         .route("/healthz", get(healthz))
         .route("/metrics", get(metrics_view))
-        .route("/v1/models", axum::routing::get(list_models).post(proxy_fallback))
+        .route(
+            "/v1/models",
+            axum::routing::get(list_models).post(proxy_fallback),
+        )
         .route("/v1/*rest", any(proxy))
         .route("/*rest", any(proxy))
         .with_state(state.clone());
 
     info!("mini-balancer listening on {}", listen);
-    info!("loaded {} backends from {}", cfg.backends.len(), args.config);
+    info!(
+        "loaded {} backends from {}",
+        cfg.backends.len(),
+        args.config
+    );
     let listener = tokio::net::TcpListener::bind(listen).await?;
     axum::serve(listener, app).await?;
     Ok(())
@@ -79,26 +89,25 @@ async fn list_models(State(state): State<Arc<state::AppState>>) -> impl IntoResp
 }
 
 /// Metrics view (JSON by default, plain text with `?format=text`).
-async fn metrics_view(
-    State(state): State<Arc<state::AppState>>,
-    uri: axum::http::Uri,
-) -> Response {
+async fn metrics_view(State(state): State<Arc<state::AppState>>, uri: axum::http::Uri) -> Response {
     let want_text = uri
         .query()
         .map(|q| q.contains("format=text"))
         .unwrap_or(false);
     if want_text {
         let text = state.metrics.format_text().await;
-        (StatusCode::OK, [("content-type", "text/plain; charset=utf-8")], text).into_response()
+        (
+            StatusCode::OK,
+            [("content-type", "text/plain; charset=utf-8")],
+            text,
+        )
+            .into_response()
     } else {
         (StatusCode::OK, axum::Json(state.metrics.snapshot().await)).into_response()
     }
 }
 
-async fn proxy_fallback(
-    state: State<Arc<state::AppState>>,
-    req: Request,
-) -> Response {
+async fn proxy_fallback(state: State<Arc<state::AppState>>, req: Request) -> Response {
     proxy(state, req).await
 }
 
@@ -157,7 +166,9 @@ async fn proxy(State(state): State<Arc<state::AppState>>, req: Request) -> Respo
                 .await;
             return (
                 StatusCode::SERVICE_UNAVAILABLE,
-                axum::Json(serde_json::json!({"error": {"message": msg, "type": "service_unavailable"}})),
+                axum::Json(
+                    serde_json::json!({"error": {"message": msg, "type": "service_unavailable"}}),
+                ),
             )
                 .into_response();
         }
@@ -177,7 +188,11 @@ async fn proxy(State(state): State<Arc<state::AppState>>, req: Request) -> Respo
         .inflight_guard(&backend.name, requested_model.clone());
     let started = Instant::now();
 
-    let target_url = format!("{}{}", backend.base_url.trim_end_matches('/'), path_and_query);
+    let target_url = format!(
+        "{}{}",
+        backend.base_url.trim_end_matches('/'),
+        path_and_query
+    );
     info!(model = ?requested_model, backend = %backend.name, method = %method, path = %path_and_query, "proxying request");
 
     let client = &state.client;
@@ -212,7 +227,9 @@ async fn proxy(State(state): State<Arc<state::AppState>>, req: Request) -> Respo
                 .record_error(&backend.name, requested_model.as_deref())
                 .await;
             // Mark backend unhealthy on connect/request failure so we recover via health checks.
-            state.mark_backend_unhealthy(&backend.name, &format!("request error: {e}")).await;
+            state
+                .mark_backend_unhealthy(&backend.name, &format!("request error: {e}"))
+                .await;
             return (
                 StatusCode::BAD_GATEWAY,
                 axum::Json(serde_json::json!({"error": {"message": format!("upstream request failed: {e}"), "type": "upstream_error"}})),
@@ -221,11 +238,15 @@ async fn proxy(State(state): State<Arc<state::AppState>>, req: Request) -> Respo
         }
     };
 
-    let status = StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let status =
+        StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut out_headers = HeaderMap::new();
     for (name, value) in upstream_resp.headers().iter() {
         // Skip hop-by-hop / length headers that axum/hyper will manage.
-        if name == header::TRANSFER_ENCODING || name == header::CONNECTION || name == header::CONTENT_LENGTH {
+        if name == header::TRANSFER_ENCODING
+            || name == header::CONNECTION
+            || name == header::CONTENT_LENGTH
+        {
             continue;
         }
         out_headers.insert(name.clone(), value.clone());
@@ -272,10 +293,8 @@ fn inject_stream_usage(body: &[u8]) -> Option<Bytes> {
     let opts = obj
         .entry("stream_options")
         .or_insert_with(|| serde_json::json!({}));
-    opts.as_object_mut()?.insert(
-        "include_usage".to_string(),
-        serde_json::Value::Bool(true),
-    );
+    opts.as_object_mut()?
+        .insert("include_usage".to_string(), serde_json::Value::Bool(true));
     serde_json::to_vec(&v).ok().map(Bytes::from)
 }
 
@@ -294,14 +313,13 @@ fn sticky_key_for(headers: &HeaderMap, body: &[u8]) -> Option<String> {
             }
         }
     }
-    if !body.is_empty() {
-        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(body) {
-            if let Some(user) = v.get("user").and_then(|u| u.as_str()) {
-                let user = user.trim();
-                if !user.is_empty() {
-                    return Some(user.to_string());
-                }
-            }
+    if !body.is_empty()
+        && let Ok(v) = serde_json::from_slice::<serde_json::Value>(body)
+        && let Some(user) = v.get("user").and_then(|u| u.as_str())
+    {
+        let user = user.trim();
+        if !user.is_empty() {
+            return Some(user.to_string());
         }
     }
     for name in ["x-forwarded-for", "x-real-ip"] {
