@@ -33,6 +33,41 @@ fn try_claim_slot(inflight: &AtomicUsize, cap: Option<usize>) -> bool {
 use tokio::sync::{Notify, RwLock};
 use tracing::{debug, info, warn};
 
+/// Live state reported by a backend's `GET /status` endpoint (Pyroclast style).
+/// Reflects what the backend is doing right now, as opposed to cumulative metrics.
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct LiveState {
+    /// Whether the backend currently has a request running.
+    pub busy: bool,
+    /// Requests queued waiting for a slot on the backend.
+    pub queued: Option<u64>,
+    /// Requests currently running on the backend.
+    pub running: Option<u64>,
+    /// Number of slots the backend reports (concurrency).
+    pub slots: Option<u64>,
+    /// What the backend is doing: prefilling the prompt or decoding (generating).
+    pub phase: Option<String>,
+    /// Prompt tokens of the currently running request.
+    pub prompt_tokens: Option<u64>,
+    /// Generated tokens so far for the currently running request.
+    pub generated: Option<u64>,
+    /// Model name of the currently running request.
+    pub model: Option<String>,
+    /// Live generation speed (tokens/sec), derived by diffing `generated` across polls.
+    pub tg_s: Option<f64>,
+    /// When this state was last observed (RFC 3339) and its age in seconds.
+    pub updated_ago_secs: Option<u64>,
+}
+
+/// Tracks the previous `generated` counter so the next `/status` poll can
+/// derive a live tokens-per-second rate.
+#[derive(Debug, Clone, Default)]
+struct LiveRate {
+    last_generated: Option<u64>,
+    last_at: Option<Instant>,
+    tg_s: Option<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub struct BackendRuntime {
     pub name: String,
@@ -47,6 +82,11 @@ pub struct BackendRuntime {
     pub discovered_capacity: Option<usize>,
     pub inflight: Arc<AtomicUsize>,
     pub notify: Arc<Notify>,
+    /// Latest live state observed from the backend, if any.
+    pub live: Option<LiveState>,
+    /// Timestamp (monotonic) at which `live` was last refreshed.
+    pub live_at: Option<Instant>,
+    live_rate: LiveRate,
 }
 
 impl BackendRuntime {
@@ -85,6 +125,8 @@ pub struct BackendSnapshot {
     pub max_concurrent_requests: Option<usize>,
     pub discovered_concurrency: Option<usize>,
     pub inflight_requests: usize,
+    /// Live state reported by the backend (`/status`), if available.
+    pub live: Option<LiveState>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -146,6 +188,9 @@ impl AppState {
                     discovered_capacity: None,
                     inflight: Arc::new(AtomicUsize::new(0)),
                     notify: Arc::new(Notify::new()),
+                    live: None,
+                    live_at: None,
+                    live_rate: LiveRate::default(),
                 }
             })
             .collect::<Vec<_>>();
@@ -208,14 +253,20 @@ impl AppState {
                 async move {
                     let res =
                         probe_backend(&client, &base_url, api_key.as_deref(), static_models).await;
-                    (name, res)
+                    let live = probe_live(&client, &base_url, api_key.as_deref()).await;
+                    (name, res, live)
                 }
             });
         let results = futures_util::future::join_all(checks).await;
 
         let mut backends = self.backends.write().await;
-        for (name, res) in results {
+        for (name, res, live) in results {
             if let Some(b) = backends.iter_mut().find(|b| b.name == name) {
+                if let Some(mut live) = live {
+                    apply_live_state(b, &mut live);
+                    b.live = Some(live);
+                    b.live_at = Some(Instant::now());
+                }
                 match res {
                     Ok(probe) => {
                         let was_unhealthy = !b.healthy;
@@ -447,6 +498,10 @@ impl AppState {
             .map(|b| {
                 let mut m: Vec<String> = b.models.iter().cloned().collect();
                 m.sort();
+                let mut live = b.live.clone();
+                if let Some(l) = live.as_mut() {
+                    l.updated_ago_secs = b.live_at.map(|t| t.elapsed().as_secs());
+                }
                 BackendSnapshot {
                     name: b.name.clone(),
                     base_url: b.base_url.clone(),
@@ -457,6 +512,7 @@ impl AppState {
                     max_concurrent_requests: b.capacity(),
                     discovered_concurrency: b.discovered_capacity,
                     inflight_requests: b.inflight.load(Ordering::Acquire),
+                    live,
                 }
             })
             .collect();
@@ -480,6 +536,54 @@ impl AppState {
 struct ProbeResult {
     models: Option<HashSet<String>>,
     discovered_capacity: Option<usize>,
+}
+
+/// Updates a backend's live rate estimate from a freshly observed `/status` payload,
+/// deriving tokens/second by diffing the `generated` counter across polls.
+fn apply_live_state(b: &mut BackendRuntime, live: &mut LiveState) {
+    let now = Instant::now();
+    if let Some(generated) = live.generated {
+        if let (Some(prev), Some(at)) = (b.live_rate.last_generated, b.live_rate.last_at) {
+            let dt = now.duration_since(at).as_secs_f64();
+            if dt > 0.0 && live.busy {
+                let delta = generated.saturating_sub(prev);
+                if delta > 0 {
+                    b.live_rate.tg_s = Some(delta as f64 / dt);
+                }
+            }
+        }
+        b.live_rate.last_generated = Some(generated);
+        b.live_rate.last_at = Some(now);
+    } else if !live.busy {
+        // No request running: keep the last rate so the field isn't stale-looking
+        // when idle, but stop updating it.
+        b.live_rate.last_generated = None;
+        b.live_rate.last_at = None;
+    }
+    live.tg_s = b.live_rate.tg_s;
+}
+
+/// Fetches `GET /status` (Pyroclast-style live state). Returns `None` when the
+/// backend does not expose it or the probe fails; live state is optional.
+async fn probe_live(
+    client: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Option<LiveState> {
+    let base = base_url.trim_end_matches('/');
+    let url = format!("{base}/status");
+    let v = get_json(client, &url, api_key).await.ok()?;
+    Some(LiveState {
+        busy: v.get("busy").and_then(|b| b.as_bool()).unwrap_or(false),
+        queued: v.get("queued").and_then(|x| x.as_u64()),
+        running: v.get("running").and_then(|x| x.as_u64()),
+        slots: v.get("slots").and_then(|x| x.as_u64()),
+        phase: v.get("phase").and_then(|x| x.as_str()).map(str::to_string),
+        prompt_tokens: v.get("prompt_tokens").and_then(|x| x.as_u64()),
+        generated: v.get("generated").and_then(|x| x.as_u64()),
+        model: v.get("model").and_then(|x| x.as_str()).map(str::to_string),
+        ..Default::default()
+    })
 }
 
 async fn get_json(
@@ -639,7 +743,7 @@ fn truncate(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppState, truncate};
+    use super::{AppState, BackendRuntime, LiveRate, LiveState, apply_live_state, truncate};
     use crate::config::{BackendConfig, Config};
 
     fn test_config() -> Config {
@@ -691,5 +795,69 @@ mod tests {
         assert_eq!(state.next_index_for_model("known").await, Some(0));
         assert_eq!(state.next_index_for_model("known").await, Some(1));
         assert_eq!(state.rr_by_model.read().await.len(), 1);
+    }
+
+    fn test_backend() -> BackendRuntime {
+        BackendRuntime {
+            name: "backend".to_string(),
+            base_url: "http://localhost:8080".to_string(),
+            api_key: None,
+            healthy: true,
+            models: Default::default(),
+            static_models: false,
+            last_error: None,
+            checked_once: true,
+            configured_capacity: None,
+            discovered_capacity: Some(1),
+            inflight: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            notify: std::sync::Arc::new(tokio::sync::Notify::new()),
+            live: None,
+            live_at: None,
+            live_rate: LiveRate::default(),
+        }
+    }
+
+    #[test]
+    fn live_rate_is_derived_from_generated_delta() {
+        let mut b = test_backend();
+        let mut live = LiveState {
+            busy: true,
+            generated: Some(100),
+            ..Default::default()
+        };
+        apply_live_state(&mut b, &mut live);
+        assert_eq!(live.tg_s, None);
+
+        // Simulate a poll one second later with 20 more tokens generated.
+        b.live_rate.last_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        let mut live2 = LiveState {
+            busy: true,
+            generated: Some(120),
+            ..Default::default()
+        };
+        apply_live_state(&mut b, &mut live2);
+        let rate = live2.tg_s.expect("speed should be derived");
+        assert!((rate - 20.0).abs() < 1.0, "unexpected rate {rate}");
+    }
+
+    #[test]
+    fn live_rate_cleared_when_idle() {
+        let mut b = test_backend();
+        let mut live = LiveState {
+            busy: true,
+            generated: Some(100),
+            ..Default::default()
+        };
+        apply_live_state(&mut b, &mut live);
+        b.live_rate.tg_s = Some(5.0);
+
+        let mut idle = LiveState {
+            busy: false,
+            generated: None,
+            ..Default::default()
+        };
+        apply_live_state(&mut b, &mut idle);
+        assert_eq!(idle.tg_s, Some(5.0));
+        assert!(b.live_rate.last_generated.is_none());
     }
 }

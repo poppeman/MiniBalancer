@@ -47,6 +47,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let app = Router::new()
         .route("/healthz", get(healthz))
+        .route("/backends", get(healthz))
         .route("/metrics", get(metrics_view))
         .route(
             "/v1/models",

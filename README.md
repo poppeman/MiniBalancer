@@ -16,7 +16,7 @@ MiniBalancer is intended for home/internal use on a trusted network. It is a sim
 - **Optional session stickiness**: consecutive requests from the same session prefer the same backend (warm prompt/KV cache); falls back to round-robin when the pinned backend is unhealthy, lacks the model, or is at capacity.
 - **Health / offline-online handling**: backends are health-checked on an interval; failed backends are marked unhealthy and automatically returned to service when they recover. Request transport failures also mark a backend unhealthy.
 - **Aggregated model list**: `GET /v1/models` on the balancer returns the union of models available on healthy backends.
-- **Status endpoint**: `GET /healthz` shows backend health, discovered models, and last errors.
+- **Status endpoint**: `GET /healthz` (alias `GET /backends`) shows backend health, discovered models, last errors, and per-backend **live state** (what the backend is doing right now: `phase` prefill/decode, prompt/generated tokens, model, live tok/s).
 - **Metrics view**: `GET /metrics` (JSON) or `GET /metrics?format=text` shows request/error counts, token counts, average latency, **in-flight request counts**, and **average generation tokens per second (`avg_tg_s`)** overall plus per model and per backend.
 
 ## Build
@@ -175,6 +175,13 @@ Token counts come from the backend's `usage.completion_tokens` field, so backend
   backends at capacity waits up to `queue_timeout_secs` for a slot, then gets `503`.
   Current caps and in-flight counts are visible in `GET /healthz`
   (`max_concurrent_requests`, `discovered_concurrency`, `inflight_requests`).
+- **Live backend state**: on the health-check interval the balancer also probes each
+  backend's `GET /status` (Pyroclast-style; optional, failures are ignored). When present,
+  the response is surfaced as a `live` object per backend in `GET /healthz` / `GET /backends`
+  with `busy`, `queued`, `running`, `slots`, `phase` (`prefill` or `decode`),
+  `prompt_tokens`, `generated`, `model`, `tg_s` (live tokens/sec derived by diffing
+  `generated` between polls), and `updated_ago_secs`. This describes what the backend is
+  doing right now, as opposed to the cumulative counters in `GET /metrics`.
 - **Session stickiness** (enabled by default; `sticky_sessions = false` restores plain
   round-robin): the balancer derives a session key from the request and pins it to the
   backend that last served it. The key is taken from, in order: the `x-session-id` or
