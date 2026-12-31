@@ -55,17 +55,38 @@ pub struct LiveState {
     pub model: Option<String>,
     /// Live generation speed (tokens/sec), derived by diffing `generated` across polls.
     pub tg_s: Option<f64>,
-    /// When this state was last observed (RFC 3339) and its age in seconds.
+    /// Per-slot detail from the backend's `/stats` endpoint, when it exposes one.
+    /// Empty for single-slot backends (which do not report agents) and backends
+    /// without `/stats`.
+    pub agents: Vec<AgentSlot>,
+    /// When this state was last observed, in seconds since the last poll.
     pub updated_ago_secs: Option<u64>,
 }
 
-/// Tracks the previous `generated` counter so the next `/status` poll can
-/// derive a live tokens-per-second rate.
+/// State of one backend slot, from `/stats` (`agents[]`).
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct AgentSlot {
+    pub slot: u64,
+    /// `idle`, `reading` (prefill), `writing` (decode) or `waiting` (queued).
+    pub state: String,
+    /// Total prompt tokens for this slot's current request.
+    pub prompt: u64,
+    /// Prompt tokens processed so far (advances during prefill).
+    pub read: u64,
+    /// Tokens generated so far (advances during decode).
+    pub written: u64,
+    /// Live tokens/sec for this slot, derived by diffing `written`/`read` across polls.
+    pub tg_s: Option<f64>,
+}
+
+/// Tracks the previous counters so the next poll can derive live tokens/sec.
 #[derive(Debug, Clone, Default)]
 struct LiveRate {
     last_generated: Option<u64>,
     last_at: Option<Instant>,
     tg_s: Option<f64>,
+    /// Per-slot previous `(written, read)` counters, in slot order.
+    slot_prev: Vec<(u64, u64)>,
 }
 
 #[derive(Debug, Clone)]
@@ -542,14 +563,18 @@ struct ProbeResult {
 /// deriving tokens/second by diffing the `generated` counter across polls.
 fn apply_live_state(b: &mut BackendRuntime, live: &mut LiveState) {
     let now = Instant::now();
+    let dt = b
+        .live_rate
+        .last_at
+        .map(|t| now.duration_since(t).as_secs_f64());
     if let Some(generated) = live.generated {
-        if let (Some(prev), Some(at)) = (b.live_rate.last_generated, b.live_rate.last_at) {
-            let dt = now.duration_since(at).as_secs_f64();
-            if dt > 0.0 && live.busy {
-                let delta = generated.saturating_sub(prev);
-                if delta > 0 {
-                    b.live_rate.tg_s = Some(delta as f64 / dt);
-                }
+        if let (Some(prev), Some(dt)) = (b.live_rate.last_generated, dt)
+            && dt > 0.0
+            && live.busy
+        {
+            let delta = generated.saturating_sub(prev);
+            if delta > 0 {
+                b.live_rate.tg_s = Some(delta as f64 / dt);
             }
         }
         b.live_rate.last_generated = Some(generated);
@@ -561,29 +586,108 @@ fn apply_live_state(b: &mut BackendRuntime, live: &mut LiveState) {
         b.live_rate.last_at = None;
     }
     live.tg_s = b.live_rate.tg_s;
+
+    // Per-slot live speed: diff each slot's tokens across polls. While writing
+    // the counter is `written`; while reading it is `read`.
+    if !live.agents.is_empty() {
+        let mut prev = std::mem::take(&mut b.live_rate.slot_prev);
+        for a in live.agents.iter_mut() {
+            let idx = a.slot as usize;
+            let (old_written, old_read) = prev.get(idx).copied().unwrap_or((0, 0));
+            if let Some(dt) = dt
+                && dt > 0.0
+            {
+                let delta = match a.state.as_str() {
+                    "writing" => a.written.saturating_sub(old_written),
+                    "reading" => a.read.saturating_sub(old_read),
+                    _ => 0,
+                };
+                if delta > 0 {
+                    a.tg_s = Some(delta as f64 / dt);
+                }
+            }
+        }
+        prev.clear();
+        for a in &live.agents {
+            let idx = a.slot as usize;
+            if prev.len() <= idx {
+                prev.resize(idx + 1, (0, 0));
+            }
+            prev[idx] = (a.written, a.read);
+        }
+        b.live_rate.slot_prev = prev;
+    } else {
+        b.live_rate.slot_prev.clear();
+    }
 }
 
-/// Fetches `GET /status` (Pyroclast-style live state). Returns `None` when the
-/// backend does not expose it or the probe fails; live state is optional.
+/// Fetches `GET /status` (aggregate live state) and `GET /stats` (per-slot
+/// `agents[]`, Pyroclast style). Returns `None` when neither endpoint is
+/// available; both are optional so OpenAI-only backends still work.
 async fn probe_live(
     client: &reqwest::Client,
     base_url: &str,
     api_key: Option<&str>,
 ) -> Option<LiveState> {
     let base = base_url.trim_end_matches('/');
-    let url = format!("{base}/status");
-    let v = get_json(client, &url, api_key).await.ok()?;
-    Some(LiveState {
-        busy: v.get("busy").and_then(|b| b.as_bool()).unwrap_or(false),
-        queued: v.get("queued").and_then(|x| x.as_u64()),
-        running: v.get("running").and_then(|x| x.as_u64()),
-        slots: v.get("slots").and_then(|x| x.as_u64()),
-        phase: v.get("phase").and_then(|x| x.as_str()).map(str::to_string),
-        prompt_tokens: v.get("prompt_tokens").and_then(|x| x.as_u64()),
-        generated: v.get("generated").and_then(|x| x.as_u64()),
-        model: v.get("model").and_then(|x| x.as_str()).map(str::to_string),
-        ..Default::default()
-    })
+    let status_url = format!("{base}/status");
+    let stats_url = format!("{base}/stats");
+    let (status_res, stats_res) = tokio::join!(
+        get_json(client, &status_url, api_key),
+        get_json(client, &stats_url, api_key),
+    );
+    let status_json = status_res.ok();
+    let stats_json = stats_res.ok();
+    if status_json.is_none() && stats_json.is_none() {
+        return None;
+    }
+    let mut live = LiveState::default();
+    if let Some(v) = status_json {
+        live.busy = v.get("busy").and_then(|b| b.as_bool()).unwrap_or(false);
+        live.queued = v.get("queued").and_then(|x| x.as_u64());
+        live.running = v.get("running").and_then(|x| x.as_u64());
+        live.slots = v.get("slots").and_then(|x| x.as_u64());
+        live.phase = v.get("phase").and_then(|x| x.as_str()).map(str::to_string);
+        live.prompt_tokens = v.get("prompt_tokens").and_then(|x| x.as_u64());
+        live.generated = v.get("generated").and_then(|x| x.as_u64());
+        live.model = v.get("model").and_then(|x| x.as_str()).map(str::to_string);
+    }
+    if let Some(v) = stats_json {
+        // /stats has some of the same aggregate fields as /status; fill gaps
+        // and prefer its per-slot data.
+        if live.queued.is_none() {
+            live.queued = v.get("queued").and_then(|x| x.as_u64());
+        }
+        if live.running.is_none() {
+            live.running = v.get("active").and_then(|x| x.as_u64());
+        }
+        if live.slots.is_none() {
+            live.slots = v.get("slots").and_then(|x| x.as_u64());
+        }
+        if !live.busy {
+            live.busy = v
+                .get("active")
+                .and_then(|x| x.as_u64())
+                .map(|a| a > 0)
+                .unwrap_or(false);
+        }
+        if let Some(agents) = v.get("agents").and_then(|a| a.as_array()) {
+            live.agents = agents
+                .iter()
+                .filter_map(|a| {
+                    Some(AgentSlot {
+                        slot: a.get("slot")?.as_u64()?,
+                        state: a.get("state")?.as_str()?.to_string(),
+                        prompt: a.get("prompt").and_then(|x| x.as_u64()).unwrap_or(0),
+                        read: a.get("read").and_then(|x| x.as_u64()).unwrap_or(0),
+                        written: a.get("written").and_then(|x| x.as_u64()).unwrap_or(0),
+                        tg_s: None,
+                    })
+                })
+                .collect();
+        }
+    }
+    Some(live)
 }
 
 async fn get_json(
@@ -859,5 +963,70 @@ mod tests {
         apply_live_state(&mut b, &mut idle);
         assert_eq!(idle.tg_s, Some(5.0));
         assert!(b.live_rate.last_generated.is_none());
+    }
+
+    #[test]
+    fn agent_speed_is_derived_per_slot() {
+        use super::AgentSlot;
+        let mut b = test_backend();
+        let slot = |state: &str, written: u64, read: u64| AgentSlot {
+            slot: 0,
+            state: state.to_string(),
+            prompt: 1000,
+            read,
+            written,
+            tg_s: None,
+        };
+
+        let mut first = LiveState {
+            busy: true,
+            agents: vec![slot("writing", 10, 1000)],
+            ..Default::default()
+        };
+        apply_live_state(&mut b, &mut first);
+        assert!(first.agents[0].tg_s.is_none());
+
+        // Simulate a poll one second later with 30 more tokens written.
+        b.live_rate.last_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        let mut second = LiveState {
+            busy: true,
+            agents: vec![slot("writing", 40, 1000)],
+            ..Default::default()
+        };
+        apply_live_state(&mut b, &mut second);
+        let rate = second.agents[0]
+            .tg_s
+            .expect("per-slot speed should be derived");
+        assert!((rate - 30.0).abs() < 1.0, "unexpected rate {rate}");
+    }
+
+    #[test]
+    fn agent_reading_speed_uses_read_counter() {
+        use super::AgentSlot;
+        let mut b = test_backend();
+        let slot = |read: u64| AgentSlot {
+            slot: 0,
+            state: "reading".to_string(),
+            prompt: 1000,
+            read,
+            written: 0,
+            tg_s: None,
+        };
+        let mut first = LiveState {
+            busy: true,
+            agents: vec![slot(100)],
+            ..Default::default()
+        };
+        apply_live_state(&mut b, &mut first);
+
+        b.live_rate.last_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        let mut second = LiveState {
+            busy: true,
+            agents: vec![slot(500)],
+            ..Default::default()
+        };
+        apply_live_state(&mut b, &mut second);
+        let rate = second.agents[0].tg_s.expect("read speed should be derived");
+        assert!((rate - 400.0).abs() < 1.0, "unexpected rate {rate}");
     }
 }

@@ -176,12 +176,16 @@ Token counts come from the backend's `usage.completion_tokens` field, so backend
   Current caps and in-flight counts are visible in `GET /healthz`
   (`max_concurrent_requests`, `discovered_concurrency`, `inflight_requests`).
 - **Live backend state**: on the health-check interval the balancer also probes each
-  backend's `GET /status` (Pyroclast-style; optional, failures are ignored). When present,
-  the response is surfaced as a `live` object per backend in `GET /healthz` / `GET /backends`
-  with `busy`, `queued`, `running`, `slots`, `phase` (`prefill` or `decode`),
+  backend's `GET /status` and `GET /stats` (Pyroclast-style; optional, failures are ignored).
+  When present, the response is surfaced as a `live` object per backend in `GET /healthz` /
+  `GET /backends` with `busy`, `queued`, `running`, `slots`, `phase` (`prefill` or `decode`),
   `prompt_tokens`, `generated`, `model`, `tg_s` (live tokens/sec derived by diffing
-  `generated` between polls), and `updated_ago_secs`. This describes what the backend is
-  doing right now, as opposed to the cumulative counters in `GET /metrics`.
+  `generated` between polls), `updated_ago_secs`, and an `agents` array with one entry per
+  backend slot (`slot`, `state` = `idle`/`reading`/`writing`/`waiting`, `prompt`, `read`,
+  `written`, `tg_s` — live tokens/sec derived by diffing each slot's `written` while
+  writing or `read` while reading). Single-slot backends report no agents. This describes
+  what the backend is doing right now, as opposed to the cumulative counters in
+  `GET /metrics`.
 - **Session stickiness** (enabled by default; `sticky_sessions = false` restores plain
   round-robin): the balancer derives a session key from the request and pins it to the
   backend that last served it. The key is taken from, in order: the `x-session-id` or
